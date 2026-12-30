@@ -151,3 +151,15 @@ def test_module_entry_point(tree):
     )
     assert result.returncode == 0
     assert result.stdout.startswith("OK:")
+
+
+def test_non_utf8_stdout_does_not_crash(tree, monkeypatch):
+    import io
+
+    write(tree, {"u.md": "[x](#código)\n"})
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert main(["u.md"]) == 1
+    stream.flush()
+    assert b"#c\\xf3digo" in buffer.getvalue()

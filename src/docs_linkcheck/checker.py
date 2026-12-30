@@ -6,7 +6,7 @@ import difflib
 import fnmatch
 import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -73,19 +73,33 @@ def _git_root(directory: Path) -> Path | None:
 def iter_markdown_files(
     paths: Iterable[str | os.PathLike[str]],
     excluded_dirs: Iterable[str] = DEFAULT_EXCLUDED_DIRS,
+    on_error: Callable[[OSError], None] | None = None,
 ) -> Iterator[Path]:
     """Markdown files under ``paths``, sorted per directory and without duplicates.
 
     Files named explicitly are always included; directory walks skip hidden directories (``.git``,
-    ``.venv``, ...) and ``excluded_dirs``.
+    ``.venv``, ...) and ``excluded_dirs``, and follow symlinked directories once each. A directory
+    that cannot be listed is passed to ``on_error``, or raises when there is none.
     """
     excluded = set(excluded_dirs)
     seen: set[Path] = set()
+
+    def walk_error(error: OSError) -> None:
+        if on_error is None:
+            raise error
+        on_error(error)
+
     for raw in paths:
         path = Path(raw)
         if path.is_dir():
             found = []
-            for dirpath, dirnames, filenames in os.walk(path):
+            visited: set[str] = set()
+            for dirpath, dirnames, filenames in os.walk(path, onerror=walk_error, followlinks=True):
+                real = os.path.realpath(dirpath)
+                if real in visited:  # a symlink loop or a second link to the same folder
+                    dirnames[:] = []
+                    continue
+                visited.add(real)
                 dirnames[:] = sorted(
                     d for d in dirnames if not d.startswith(".") and d not in excluded
                 )
@@ -133,7 +147,21 @@ class Checker:
 
     def check(self, paths: Iterable[str | os.PathLike[str]]) -> Report:
         report = Report()
-        for path in iter_markdown_files(paths):
+
+        def unlistable(error: OSError) -> None:
+            reason = error.strerror or str(error)
+            report.problems.append(
+                Problem(
+                    Path(error.filename or "."),
+                    1,
+                    1,
+                    "",
+                    "unreadable",
+                    f"cannot list this directory, its files were not checked: {reason}",
+                )
+            )
+
+        for path in iter_markdown_files(paths, on_error=unlistable):
             report.files.append(path)
             try:
                 doc = self.document(path)
