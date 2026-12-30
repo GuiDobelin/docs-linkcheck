@@ -230,8 +230,8 @@ class Checker:
                 hint = os.path.relpath(actual, source_path.parent)
                 return (
                     "case-mismatch",
-                    f"{path_part} differs in case from the file on disk "
-                    "(breaks on case-sensitive systems and on GitHub)",
+                    f"{path_part} differs in case from the file on disk, "
+                    "which breaks on GitHub and other case-sensitive systems",
                     Path(hint).as_posix(),
                 )
             resolved = actual
