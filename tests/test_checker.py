@@ -260,3 +260,27 @@ def test_root_given_through_a_symlink(tmp_path, monkeypatch):
     (tmp_path / "link").symlink_to(tmp_path / "real")
     monkeypatch.chdir(tmp_path / "real")
     assert check(["docs"], root=tmp_path / "link").ok
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX non-root")
+def test_unlistable_directory_is_reported(tmp_path):
+    write(tmp_path, {"a.md": "", "private/b.md": "[x](nope.md)\n"})
+    (tmp_path / "private").chmod(0)
+    try:
+        report = check([tmp_path], root=tmp_path)
+        with pytest.raises(PermissionError):
+            list(iter_markdown_files([tmp_path]))
+    finally:
+        (tmp_path / "private").chmod(0o755)
+    assert [p.name for p in report.files] == ["a.md"]
+    assert [(p.path.name, p.code) for p in report.problems] == [("private", "unreadable")]
+    assert "were not checked" in report.problems[0].message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_symlinked_directories_are_walked_once(tmp_path):
+    write(tmp_path, {"shared/a.md": "", "docs/b.md": ""})
+    (tmp_path / "docs" / "shared").symlink_to(tmp_path / "shared")
+    (tmp_path / "shared" / "loop").symlink_to(tmp_path / "shared")
+    walked = [p.relative_to(tmp_path).as_posix() for p in iter_markdown_files([tmp_path / "docs"])]
+    assert walked == ["docs/b.md", "docs/shared/a.md"]
