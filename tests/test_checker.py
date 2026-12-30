@@ -223,3 +223,40 @@ def test_unreadable_directory_counts_as_missing(tmp_path):
     finally:
         (tmp_path / "locked").chmod(0o755)
     assert codes(report) == [("a.md", 1, "missing-file", "locked/b.md")]
+
+
+def test_unreadable_files_are_reported_not_raised(tmp_path):
+    write(tmp_path, {"a.md": "[x](latin.md#title) [y](latin.md)\n"})
+    (tmp_path / "latin.md").write_bytes("# Título\n".encode("latin-1"))
+    report = check([tmp_path], root=tmp_path)
+    assert sorted(codes(report)) == [
+        ("a.md", 1, "unreadable", "latin.md#title"),
+        ("latin.md", 1, "unreadable", ""),
+    ]
+    assert Checker(tmp_path).check_file(tmp_path / "latin.md")[0].code == "unreadable"
+
+
+def test_default_root_is_the_checkout_of_each_file(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    write(repo, {"docs/a.md": "[x](../README.md) [y](/README.md)\n", "README.md": ""})
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / ".git").mkdir(parents=True)
+    monkeypatch.chdir(elsewhere)
+    assert check([repo / "docs"]).ok
+
+
+def test_default_root_without_git_is_the_working_directory(tmp_path, monkeypatch):
+    if any((parent / ".git").exists() for parent in (tmp_path, *tmp_path.parents)):
+        pytest.skip("temporary directory lives inside a git checkout")
+    write(tmp_path, {"docs/a.md": "[x](../README.md)\n", "README.md": ""})
+    monkeypatch.chdir(tmp_path)
+    assert check(["docs"]).ok
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_root_given_through_a_symlink(tmp_path, monkeypatch):
+    write(tmp_path, {"real/docs/a.md": "[x](../README.md)\n", "real/README.md": ""})
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    monkeypatch.chdir(tmp_path / "real")
+    assert check(["docs"], root=tmp_path / "link").ok
