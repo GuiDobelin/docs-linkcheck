@@ -21,3 +21,5 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest -q
+      - name: Check this repo's own docs
+        run: docs-linkcheck --format github README.md CHANGELOG.md CONTRIBUTING.md
