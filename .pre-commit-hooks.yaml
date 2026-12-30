@@ -1,0 +1,6 @@
+- id: docs-linkcheck
+  name: docs-linkcheck
+  description: Check relative links and heading anchors in Markdown files.
+  entry: docs-linkcheck
+  language: python
+  types: [markdown]
