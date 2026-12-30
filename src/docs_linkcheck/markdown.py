@@ -18,7 +18,8 @@ LinkKind = Literal["inline", "image", "definition", "html"]
 
 _FENCE_RE = re.compile(r"^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})(.*)$")
 _LIST_ITEM_RE = re.compile(r"^[ \t]*(?:>[ \t]?)*[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
-_ATX_RE = re.compile(r"^ {0,3}(?:>[ \t]?)*[ \t]*(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+# At most 3 spaces of indentation (after any ``>`` markers): more is code or a continuation.
+_ATX_RE = re.compile(r"^ {0,3}(?:> ?[ ]{0,3})*(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _ATX_CLOSING_RE = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
 _SETEXT_RE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 _ATTR_LIST_RE = re.compile(r"[ \t]*\{:?[ \t]*([^{}]*)\}[ \t]*$")
@@ -29,7 +30,7 @@ _CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)((?:(?!\n[ \t]*\n).)+?)(?<!`)\1(?!`)
 # Escaped brackets are not link syntax; ``\\`` is consumed first so ``\\[`` still opens one.
 _ESCAPED_RE = re.compile(r"\\[\\\[\]`]")
 _DEFINITION_RE = re.compile(
-    r"^ {0,3}\[((?:[^\[\]\\]|\\.)+)\]:[ \t]*(?:<([^<>\n]*)>|(\S+))", re.MULTILINE
+    r"^ {0,3}(?:> ?[ ]{0,3})*\[((?:[^\[\]\\]|\\.)+)\]:[ \t]*(?:<([^<>\n]*)>|(\S+))", re.MULTILINE
 )
 _HTML_ID_RE = re.compile(
     r"<[a-zA-Z][a-zA-Z0-9-]*\b[^>]*?\s(?:id|name)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))",
@@ -41,10 +42,14 @@ _HTML_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 # Inline markup removed when turning heading source into the text a renderer would show.
-_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])")
+_PARENS = r"\((?:[^()]|\([^()]*\))*\)"  # a destination with one level of nested parentheses
+_IMAGE_RE = re.compile(r"!\[[^\]]*\]" + _PARENS)
+_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\](?:" + _PARENS + r"|\[[^\]]*\])")
 _TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
-_EMPHASIS_RE = re.compile(r"\*+|~~|(?<![^\W_])_+|_+(?![^\W_])")
+# ``*`` and ``~`` never survive either slug rule, so dropping them all is safe. ``_`` does, so
+# only a matched pair that opens and closes outside a word (``_em_``, ``__init__``) is markup.
+_MARKUP_CHARS_RE = re.compile(r"\*+|~~")
+_UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<![^\W_])(_+)(?=[^_\s])(.*?[^_\s])\1(?![^\W_])")
 _BACKSLASH_RE = re.compile(r"\\([!-/:-@\[-`{-~])")
 
 
@@ -91,8 +96,11 @@ def parse(text: str) -> Document:
     lines = text.split("\n")
     code = _code_lines(lines)
     block_masked = "\n".join(" " * len(line) if code[i] else line for i, line in enumerate(lines))
-    block_masked = _COMMENT_RE.sub(_blank, block_masked)
     masked = _CODE_SPAN_RE.sub(_blank, block_masked)
+    # Comments are found after code spans are hidden, so a literal `<!--` in code opens none.
+    comments = [match.span() for match in _COMMENT_RE.finditer(masked)]
+    masked = _blank_spans(masked, comments)
+    block_masked = _blank_spans(block_masked, comments)
     masked = _ESCAPED_RE.sub(_blank, masked)
 
     doc = Document()
@@ -130,6 +138,19 @@ def parse(text: str) -> Document:
 
 def _blank(match: re.Match[str]) -> str:
     return re.sub(r"[^\n]", " ", match.group(0))
+
+
+def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    pieces = []
+    previous = 0
+    for start, end in spans:
+        pieces.append(text[previous:start])
+        pieces.append(re.sub(r"[^\n]", " ", text[start:end]))
+        previous = end
+    pieces.append(text[previous:])
+    return "".join(pieces)
 
 
 def _first(groups: tuple[str | None, ...]) -> str:
@@ -257,7 +278,12 @@ def rendered_text(source: str) -> str:
         part = _IMAGE_RE.sub("", parts[i])
         part = _LINK_TEXT_RE.sub(r"\1", part)
         part = _TAG_RE.sub("", part)
-        part = _EMPHASIS_RE.sub("", part)
+        part = _MARKUP_CHARS_RE.sub("", part)
+        while True:
+            stripped = _UNDERSCORE_EMPHASIS_RE.sub(r"\2", part)
+            if stripped == part:
+                break
+            part = stripped
         part = _BACKSLASH_RE.sub(r"\1", part)
         parts[i] = html.unescape(part)
     return "".join(parts).strip()

@@ -16,7 +16,12 @@ from .markdown import Document, parse
 from .slugs import STYLES, Slugger, Style
 
 ProblemCode = Literal[
-    "missing-file", "missing-anchor", "case-mismatch", "outside-root", "undefined-reference"
+    "missing-file",
+    "missing-anchor",
+    "case-mismatch",
+    "outside-root",
+    "undefined-reference",
+    "unreadable",
 ]
 
 MARKDOWN_SUFFIXES = (".md", ".markdown")
@@ -55,10 +60,14 @@ def find_root(start: str | os.PathLike[str] = ".") -> Path:
     start_path = Path(start).absolute()
     if start_path.is_file():
         start_path = start_path.parent
-    for candidate in (start_path, *start_path.parents):
+    return _git_root(start_path) or start_path
+
+
+def _git_root(directory: Path) -> Path | None:
+    for candidate in (directory, *directory.parents):
         if (candidate / ".git").exists():
             return candidate
-    return start_path
+    return None
 
 
 def iter_markdown_files(
@@ -98,7 +107,12 @@ def iter_markdown_files(
 
 
 class Checker:
-    """Check links offline. Results for each target file are cached, so reuse one instance."""
+    """Check links offline. Results for each target file are cached, so reuse one instance.
+
+    ``root`` is where root-relative links (``/docs/x.md``) start and the boundary links may not
+    cross. Without one, each file uses the git checkout that contains it, or the working
+    directory for files outside any checkout.
+    """
 
     def __init__(
         self,
@@ -109,25 +123,34 @@ class Checker:
     ) -> None:
         if style not in STYLES:
             raise ValueError(f"unknown slug style {style!r}; expected one of {', '.join(STYLES)}")
-        self.root = Path(root).absolute() if root is not None else find_root()
+        self.root = Path(root).absolute() if root is not None else None
         self.style: Style = style
         self.ignore = tuple(ignore)
         self._documents: dict[Path, Document] = {}
         self._anchors: dict[Path, set[str]] = {}
         self._listings: dict[Path, list[str] | None] = {}
+        self._roots: dict[Path, Path] = {}
 
     def check(self, paths: Iterable[str | os.PathLike[str]]) -> Report:
         report = Report()
         for path in iter_markdown_files(paths):
             report.files.append(path)
-            doc = self.document(path)
+            try:
+                doc = self.document(path)
+            except (OSError, UnicodeDecodeError) as exc:
+                report.problems.append(_unreadable(path, exc))
+                continue
             report.links_checked += len(doc.links)
             report.problems.extend(self.check_document(path, doc))
         return report
 
     def check_file(self, path: str | os.PathLike[str]) -> list[Problem]:
         path = Path(path)
-        return self.check_document(path, self.document(path))
+        try:
+            doc = self.document(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            return [_unreadable(path, exc)]
+        return self.check_document(path, doc)
 
     def check_document(self, path: Path, doc: Document) -> list[Problem]:
         problems = [
@@ -189,21 +212,22 @@ class Checker:
         path_part = unquote(path_part.split("?", 1)[0])
         fragment = unquote(fragment)
 
+        source_path, root = self._locate(source)
         if not path_part:
-            resolved = source.absolute()
+            resolved = source_path
         elif path_part.startswith("/"):
-            resolved = Path(os.path.normpath(self.root / path_part.lstrip("/")))
+            resolved = Path(os.path.normpath(root / path_part.lstrip("/")))
         else:
-            resolved = Path(os.path.normpath(source.absolute().parent / path_part))
+            resolved = Path(os.path.normpath(source_path.parent / path_part))
 
         if path_part:
-            if not _is_relative_to(resolved, self.root):
-                return "outside-root", f"{path_part} points outside the root {self.root}", None
-            exact, actual = self._exact_case(resolved)
+            if not _is_relative_to(resolved, root):
+                return "outside-root", f"{path_part} points outside the root {root}", None
+            exact, actual = self._exact_case(resolved, root)
             if actual is None:
                 return "missing-file", f"{path_part} does not exist", None
             if not exact:
-                hint = os.path.relpath(actual, source.absolute().parent)
+                hint = os.path.relpath(actual, source_path.parent)
                 return (
                     "case-mismatch",
                     f"{path_part} differs in case from the file on disk "
@@ -217,7 +241,10 @@ class Checker:
         markdown_file = self._markdown_target(resolved)
         if markdown_file is None:
             return None  # anchors in non-Markdown files (code lines, HTML) are not checked
-        anchors = self.anchors(markdown_file)
+        try:
+            anchors = self.anchors(markdown_file)
+        except (OSError, UnicodeDecodeError) as exc:
+            return "unreadable", f"cannot read {path_part} to check #{fragment}: {exc}", None
         if fragment in anchors or (self.style == "github" and fragment.lower() in anchors):
             return None
         close = difflib.get_close_matches(fragment, sorted(anchors), n=1, cutoff=0.6)
@@ -238,10 +265,32 @@ class Checker:
                     return resolved / name
         return None
 
-    def _exact_case(self, resolved: Path) -> tuple[bool, Path | None]:
+    def _locate(self, source: Path) -> tuple[Path, Path]:
+        """Absolute path of ``source`` and the root that applies to it.
+
+        If the root was given through a symlink (or the working directory is one), the two
+        spellings are compared by their real paths instead.
+        """
+        source_path = source.absolute()
+        root = self.root
+        if root is None:
+            parent = source_path.parent
+            if parent not in self._roots:
+                cwd = Path.cwd()
+                fallback = cwd if _is_relative_to(parent, cwd) else parent
+                self._roots[parent] = _git_root(parent) or fallback
+            root = self._roots[parent]
+        if not _is_relative_to(source_path, root):
+            real_source = Path(os.path.realpath(source_path))
+            real_root = Path(os.path.realpath(root))
+            if _is_relative_to(real_source, real_root):
+                return real_source, real_root
+        return source_path, root
+
+    def _exact_case(self, resolved: Path, root: Path) -> tuple[bool, Path | None]:
         """Whether ``resolved`` exists with exactly this spelling, and its on-disk spelling."""
-        parts = resolved.relative_to(self.root).parts
-        current = self.root
+        parts = resolved.relative_to(root).parts
+        current = root
         exact = True
         for part in parts:
             listing = self._listing(current)
@@ -275,6 +324,10 @@ def check(
 ) -> Report:
     """Check every Markdown file under ``paths``; see :class:`Checker`."""
     return Checker(root, style=style, ignore=ignore).check(paths)
+
+
+def _unreadable(path: Path, exc: Exception) -> Problem:
+    return Problem(path, 1, 1, "", "unreadable", f"cannot read this file: {exc}")
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:

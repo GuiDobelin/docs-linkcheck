@@ -154,3 +154,32 @@ def test_rendered_text_strips_inline_markup():
 def test_crlf_input():
     doc = parse("# Title\r\n\r\n[a](a.md)\r\n")
     assert [(link.target, link.line, link.column) for link in doc.links] == [("a.md", 3, 5)]
+
+
+def test_indented_hash_lines_are_not_headings():
+    text = (
+        "# Real\nparagraph\n    # continuation, not a heading\n"
+        "- item\n\n        # code in a list\n> ## Quoted\n"
+    )
+    assert [h.text for h in parse(text).headings] == ["Real", "Quoted"]
+
+
+def test_unpaired_underscores_are_kept_in_heading_text():
+    assert rendered_text("_private helpers") == "_private helpers"
+    assert rendered_text("trailing_ and _leading") == "trailing_ and _leading"
+    assert rendered_text("__dunder__ and _a_ _b_") == "dunder and a b"
+
+
+def test_definitions_inside_blockquotes():
+    doc = parse("> See [the spec][spec].\n>\n> [spec]: spec.md\n")
+    assert doc.undefined_references == []
+    assert [(link.target, link.kind) for link in doc.links] == [("spec.md", "definition")]
+
+
+def test_comment_opener_inside_code_does_not_hide_links():
+    text = "Write `<!--` to start.\n\n[a](a.md)\n\nThen `-->` ends it. <!-- [hidden](h.md) -->\n"
+    assert targets(text) == ["a.md"]
+
+
+def test_heading_link_with_parentheses_in_destination():
+    assert rendered_text("See [docs](page_(1).md) and ![i](a_(b).png)") == "See docs and"
